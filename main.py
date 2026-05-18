@@ -1,85 +1,124 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, status
 import pandas as pd
 import requests
 import uuid
 from datetime import datetime   
 import json
+from fastapi.responses import JSONResponse
+# from fastapi.status import status
 
 
 app = FastAPI()
 
+BASE_URL = "https://hospital-directory.onrender.com/hospitals/"
+
+
+async def create_hospital(payload, row_number):
+        try:
+            res =  requests.post(BASE_URL, json=payload)
+
+            if res.status_code in [200, 201]:
+                data = res.json()
+                return {
+                    "row": row_number,
+                    "hospital_id": data["id"],
+                    "name": payload["name"],
+                    "status": "created",
+                    "status_code": res.status_code
+                }
+            else:
+                return {
+                    "row": row_number,
+                    "hospital_id": None,
+                    "name": payload["name"],
+                    "status": "failed",
+                    "status_code": res.status_code
+
+                }
+
+        except Exception as e:
+            return {
+                "row": row_number,
+                "hospital_id": None,
+                "name": payload["name"],
+                "status": "failed_exception",
+                "error": str(e),
+                "status_code": 500
+            }
+
+
 
 @app.post("/hospitals/bulk")
-async def process_with_pandas(file: UploadFile = File(...)):
-    # read_csv can handle the underlying file object directly
-    print("herer")
+async def hospital_bulk_processing(file: UploadFile = File(...)):
     try:
-        df = pd.read_csv(file.file)
-    except Exception as e:
-                raise HTTPException(status_code=400, detail="Invalid CSV file")
+        # validate CSV file
+        try:
+            df = pd.read_csv(file.file)
+        except Exception as e:
+                    raise HTTPException(status_code=400, detail="Invalid CSV file")
 
-    len_df = len(df)
-    if len_df>20:
-        return {'message': "Maximum length of 20 records allowrd in CSV"}
+        # length check
+        len_df = len(df)
+        if len_df>20:
+            return {'message': "Maximum length of 20 records allowrd in CSV"}
 
-    # Example: Calculate a summary or clean data
-    batch_id = uuid.uuid4()
-    print("batch_id", batch_id)
-    failed_hospitals,processed_hospitals = 0, 0
-    start_time = datetime.now()
-    hospitals=[]
-    for i, row in df.iterrows():
-        response = requests.post(
-            "https://hospital-directory.onrender.com/hospitals/",
-            json={
-                "name": row["Name"],
-                "address": row["address"],
-                "creation_batch_id": str(batch_id)
+        batch_id = str(uuid.uuid4())
+        print("batch_id", batch_id)
+        failed_hospitals, processed_hospitals = 0, 0
+        start_time = datetime.now()
+        hospitals=[]
+
+        status_dict = {
+        "created":"created_and_activated",
+        "failed": "created_not_activated"
+        }
+        for i, row in df.iterrows():
+            payload = {
+                    "name": row["Name"],
+                    "address": row["address"],
+                    "creation_batch_id": batch_id
             }
-        )
-        # import pdb;pdb.set_trace()
-        print("response_id", json.loads(response.content))
-        
-        hospitals.append({
-            'row':i + 1,
-            "hospital_id":json.loads(response.content)['id'],
-            "name": row['Name']
-                    })
-        
-        if response.status_code ==200:
-            processed_hospitals +=1
-            print(f'hospital not created for row {row}')
-        else:
-            failed_hospitals += 1
-        
-    
-    #activate all the hospital
-    activate_response = requests.patch(
-    f"https://hospital-directory.onrender.com/hospitals/batch/{batch_id}/activate")
+            response = await create_hospital(payload, i)
 
-    print("activateresponse", activate_response)
-    
-    batch_activated = True
-    status = "created_and_activated"
+            hospitals.append({
+                'row':i + 1,
+                "hospital_id":response['hospital_id'],
+                "name": row['Name'],
+                "status": status_dict[response['status']]
+                        })
+            
+            if response['status_code'] in [200,201]:
+                processed_hospitals +=1
+                print(f'hospital created for row {row}')
+            else:
+                failed_hospitals += 1
+                print(f'hospital creation failed for row {row}')
 
-    if activate_response.status_code!=200:
-        batch_activated=False
-        status = "created_not_activated"
-        print("not actiavted")
-    
-    # added status
-    for i in hospitals:
-        i['status'] = status
+            
+        
+        #activate all the hospital
+        activate_response = requests.patch(
+        f"{BASE_URL}batch/{batch_id}/activate")
 
-    
-    processing_time = datetime.now()-start_time
-    data = {
-        "batch_id": batch_id,
-        'total_hospitals': len_df,
-        'processed_hospitals': processed_hospitals,
-        "failed_hospitals":failed_hospitals,
-        "processing_time_seconds": processing_time,
-        "batch_activated": batch_activated,
-        "hospitals": hospitals
-    }
-    return data
+        print("activate response", activate_response)
+        
+        # batch activated check
+        batch_activated = True if activate_response.status_code == 200 else False
+
+        # calculate processing time
+        processing_time = datetime.now()-start_time
+
+        # response
+        data = {
+            "batch_id": batch_id,
+            'total_hospitals': len_df,
+            'processed_hospitals': processed_hospitals,
+            "failed_hospitals":failed_hospitals,
+            "processing_time_seconds": str(processing_time),
+            "batch_activated": batch_activated,
+            "hospitals": hospitals
+        }
+        return JSONResponse(content={'data':data}, status_code=status.HTTP_200_OK)
+
+    except Exception as e:
+         return JSONResponse(content = {'detail':str(e)}, status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
